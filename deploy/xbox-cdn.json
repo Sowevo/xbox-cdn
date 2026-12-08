@@ -1,0 +1,38 @@
+{
+  "clients": [
+    "10.0.0.7",
+    "10.0.0.8"
+  ],
+  "router_ip": "10.0.0.1",
+  "upstream_dns": "127.0.0.1:53",
+  "dns_port": 15353,
+  "http_port": 18080,
+  "wan_interface": "pppoe-wan",
+  "domestic_host": "assets2.xboxlive.cn",
+  "nodes": [
+    "60.28.127.200",
+    "123.6.190.174",
+    "60.28.127.201",
+    "123.6.190.239"
+  ],
+  "probe_dns": [
+    "117.50.10.10",
+    "202.106.0.20",
+    "223.5.5.5",
+    "119.29.29.29",
+    "114.114.114.114",
+    "180.76.76.76",
+    "180.184.1.1"
+  ],
+  "probe_hosts": [
+    "assets1.xboxlive.cn",
+    "assets2.xboxlive.cn"
+  ],
+  "max_nodes": 4,
+  "min_speed_mbps": 80,
+  "pid_file": "/var/run/xbox-cdn.pid",
+  "last_path_file": "/tmp/xbox-cdn-last-path",
+  "default_test_path": "/Z/c0d4c42a-faf2-4ac9-b70e-cb26ffc0487b/3202719e-b4b4-421c-9f8f-70d1c4a7d60b/1.0.3.1.dfc98592-cd42-443b-b7af-4a9b6b2c873c/RockstarGamesInc.28872443D20A7_1.0.3.1_neutral__k2ss7vbb13xte_xs.xvc",
+  "default_test_offset": 140000000000,
+  "test_chunk_bytes": 20971520
+}
