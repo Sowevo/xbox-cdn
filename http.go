@@ -7,11 +7,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
 // NewHTTPServer builds the HTTP 302 redirect server for Xbox CDN domains.
 func NewHTTPServer(state *RuntimeState, addr string) *http.Server {
+	var mu sync.Mutex
+	var lastSavedPath string
+	var lastLoggedKey string
+
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -48,18 +53,35 @@ func NewHTTPServer(state *RuntimeState, addr string) *http.Server {
 		}
 
 		if isPackagePath(reqPath) && cfg.LastPathFile != "" {
-			saveLastPath(cfg.LastPathFile, reqPath)
+			mu.Lock()
+			changed := reqPath != lastSavedPath
+			if changed {
+				lastSavedPath = reqPath
+			}
+			mu.Unlock()
+			if changed {
+				saveLastPath(cfg.LastPathFile, reqPath)
+			}
 		}
 
 		target := "http://" + cfg.DomesticHost + reqPath
 		w.Header().Set("Location", target)
-		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Cache-Control", "public, max-age=60")
 		w.Header().Set("Content-Length", "0")
 		w.WriteHeader(http.StatusFound)
 
 		for _, c := range cfg.Clients {
 			if c == clientIP {
-				log.Printf("Xbox HTTP 302 %s -> %s (%s)", host, cfg.DomesticHost, reqPath)
+				logKey := host + "|" + cfg.DomesticHost + "|" + reqPath
+				mu.Lock()
+				shouldLog := logKey != lastLoggedKey
+				if shouldLog {
+					lastLoggedKey = logKey
+				}
+				mu.Unlock()
+				if shouldLog {
+					log.Printf("Xbox HTTP 302 %s -> %s (%s)", host, cfg.DomesticHost, reqPath)
+				}
 				break
 			}
 		}
