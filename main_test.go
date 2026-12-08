@@ -297,3 +297,41 @@ func TestRenderNFTTableAndConfigRoundtrip(t *testing.T) {
 		t.Fatalf("single node should not emit numgen:\n%s", nft1)
 	}
 }
+
+func TestSustainedBenchmarkDetectsThrottle(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", "bytes 0-9999999/10000000")
+		w.WriteHeader(http.StatusPartialContent)
+		flusher, _ := w.(http.Flusher)
+
+		// Burst 512 KiB immediately, then throttle to small chunks.
+		burst := make([]byte, 512*1024)
+		_, _ = w.Write(burst)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		time.Sleep(180 * time.Millisecond)
+
+		slow := make([]byte, 16*1024)
+		for i := 0; i < 6; i++ {
+			_, err := w.Write(slow)
+			if err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(70 * time.Millisecond)
+		}
+	}))
+	defer srv.Close()
+
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	res := benchmarkSustained(addr, "assets2.xboxlive.cn", "/Z/test.xvc", 0, 500*time.Millisecond, 150*time.Millisecond, nil)
+	if res.Code != http.StatusPartialContent {
+		t.Fatalf("expected 206, got %d (err=%s)", res.Code, res.Err)
+	}
+	if res.BurstMbps <= res.SteadyMbps*2 {
+		t.Fatalf("expected burst (%.2f Mbps) >> steady (%.2f Mbps)", res.BurstMbps, res.SteadyMbps)
+	}
+}

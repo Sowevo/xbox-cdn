@@ -26,15 +26,17 @@ type ProbeOptions struct {
 }
 
 type probeResult struct {
-	IP     string
-	Host   string
-	Code   int
-	Bytes  int64
-	Secs   float64
-	Mbps   float64
-	Server string
-	Cache  string
-	Err    string
+	IP         string
+	Host       string
+	Code       int
+	Bytes      int64
+	Secs       float64
+	Mbps       float64
+	BurstMbps  float64
+	SteadyMbps float64
+	Server     string
+	Cache      string
+	Err        string
 }
 
 // RunProbe discovers candidate CDN IPs across multiple DNS servers, benchmarks them
@@ -89,7 +91,38 @@ func RunProbe(cfg *Config, cfgPath string, opts ProbeOptions) error {
 		return results[i].Mbps > results[j].Mbps
 	})
 
-	selected := selectTopNodes(results, cfg.DomesticHost, cfg.MaxNodes, cfg.MinSpeedMbps)
+	var finalists []probeResult
+	for _, r := range results {
+		if r.Host == cfg.DomesticHost && r.Code == http.StatusPartialContent {
+			finalists = append(finalists, r)
+			if len(finalists) >= 6 {
+				break
+			}
+		}
+	}
+	if len(finalists) == 0 {
+		return fmt.Errorf("no healthy HTTP 206 nodes found for %s", cfg.DomesticHost)
+	}
+
+	fmt.Printf("\nStage 2: 5s sustained steady-state test on top %d finalists (ignoring first 1s burst)...\n", len(finalists))
+	sustained := make([]probeResult, 0, len(finalists))
+	sustainedOffset := offset + 32*1024*1024
+	for _, f := range finalists {
+		sr := benchmarkSustained(f.IP, cfg.DomesticHost, testPath, sustainedOffset, 5*time.Second, 1*time.Second, localIP)
+		sustained = append(sustained, sr)
+		printSustainedLine(sr)
+	}
+
+	sort.SliceStable(sustained, func(i, j int) bool {
+		iOK := sustained[i].Code == http.StatusPartialContent
+		jOK := sustained[j].Code == http.StatusPartialContent
+		if iOK != jOK {
+			return iOK
+		}
+		return sustained[i].SteadyMbps > sustained[j].SteadyMbps
+	})
+
+	selected := selectTopNodes(sustained, cfg.DomesticHost, cfg.MaxNodes, cfg.MinSpeedMbps)
 	if len(selected) == 0 {
 		return fmt.Errorf("no healthy HTTP 206 nodes found for %s", cfg.DomesticHost)
 	}
@@ -292,6 +325,108 @@ func benchmarkNode(ip, host, reqPath string, offset, chunk int64, localIP net.IP
 	return res
 }
 
+func benchmarkSustained(ip, host, reqPath string, offset int64, totalDur, warmupDur time.Duration, localIP net.IP) probeResult {
+	res := probeResult{IP: ip, Host: host}
+	targetAddr := ip
+	if !strings.Contains(targetAddr, ":") {
+		targetAddr = net.JoinHostPort(ip, "80")
+	}
+
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	if localIP != nil {
+		dialer.LocalAddr = &net.TCPAddr{IP: localIP}
+	}
+
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "tcp4", targetAddr)
+		},
+		DisableKeepAlives: true,
+	}
+	defer transport.CloseIdleConnections()
+
+	ctx, cancel := context.WithTimeout(context.Background(), totalDur+3*time.Second)
+	defer cancel()
+
+	client := &http.Client{
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	const rangeSize int64 = 150 * 1024 * 1024
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+host+reqPath, nil)
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	req.Host = host
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+rangeSize-1))
+
+	resp, err := client.Do(req)
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	defer resp.Body.Close()
+
+	res.Code = resp.StatusCode
+	res.Server = resp.Header.Get("Server")
+	if xc := resp.Header.Get("X-Cache"); xc != "" {
+		res.Cache = xc
+	} else if xcl := resp.Header.Get("X-Cache-Lookup"); xcl != "" {
+		res.Cache = xcl
+	}
+
+	buf := make([]byte, 32*1024)
+	readStart := time.Now()
+	var warmupBytes, steadyBytes int64
+	var warmupEnded time.Duration
+	for {
+		if time.Since(readStart) >= totalDur {
+			break
+		}
+		n, rerr := resp.Body.Read(buf)
+		elapsed := time.Since(readStart)
+		if n > 0 {
+			if elapsed <= warmupDur {
+				warmupBytes += int64(n)
+				warmupEnded = elapsed
+			} else {
+				steadyBytes += int64(n)
+			}
+		}
+		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) && warmupBytes+steadyBytes == 0 {
+				res.Err = rerr.Error()
+			}
+			break
+		}
+	}
+
+	totalElapsed := time.Since(readStart)
+	if totalElapsed <= 0 {
+		totalElapsed = time.Millisecond
+	}
+	totalBytes := warmupBytes + steadyBytes
+	res.Bytes = totalBytes
+	res.Secs = totalElapsed.Seconds()
+	res.Mbps = float64(totalBytes) * 8 / res.Secs / 1e6
+
+	if warmupEnded > 0 {
+		res.BurstMbps = float64(warmupBytes) * 8 / warmupEnded.Seconds() / 1e6
+	}
+	steadyDur := totalElapsed - warmupDur
+	if steadyDur > 50*time.Millisecond && steadyBytes > 0 {
+		res.SteadyMbps = float64(steadyBytes) * 8 / steadyDur.Seconds() / 1e6
+	} else {
+		res.SteadyMbps = res.Mbps
+	}
+	return res
+}
+
 func printProbeLine(r probeResult) {
 	if r.Err != "" && r.Bytes == 0 {
 		fmt.Printf("  %-16s | %-19s | ERR: %s\n", r.IP, r.Host, r.Err)
@@ -299,6 +434,16 @@ func printProbeLine(r probeResult) {
 	}
 	fmt.Printf("  %-16s | %-19s | HTTP %-3d | %6.2f Mbps | %4.2fs | %s (%s)\n",
 		r.IP, r.Host, r.Code, r.Mbps, r.Secs, r.Server, r.Cache)
+}
+
+func printSustainedLine(r probeResult) {
+	if r.Err != "" && r.Bytes == 0 {
+		fmt.Printf("  %-16s | ERR: %s\n", r.IP, r.Err)
+		return
+	}
+	mib := float64(r.Bytes) / (1024 * 1024)
+	fmt.Printf("  %-16s | HTTP %-3d | burst %6.2f Mbps -> steady %6.2f Mbps (%.1f MiB in %.2fs)\n",
+		r.IP, r.Code, r.BurstMbps, r.SteadyMbps, mib, r.Secs)
 }
 
 func selectTopNodes(sorted []probeResult, targetHost string, maxNodes int, minMbps float64) []string {
@@ -309,7 +454,11 @@ func selectTopNodes(sorted []probeResult, targetHost string, maxNodes int, minMb
 			continue
 		}
 		fallback = append(fallback, r.IP)
-		if r.Mbps >= minMbps {
+		score := r.SteadyMbps
+		if score == 0 {
+			score = r.Mbps
+		}
+		if score >= minMbps {
 			fast = append(fast, r.IP)
 		}
 		if len(fast) >= maxNodes {
